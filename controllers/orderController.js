@@ -5,6 +5,7 @@ const { verifyCollection } = require('../services/lenco');
 
 const PAY_METHODS = ['airtel', 'mtn', 'card', 'cash'];
 const DELIVERY = { lusaka: 'Lusaka (Yango biker)', outside: 'Outside Lusaka (Platinum)' };
+const cardAllowed = () => String(process.env.ALLOW_CARD_PAYMENTS || 'false').toLowerCase() === 'true';
 const cashAllowed = () => String(process.env.ALLOW_CASH_ON_DELIVERY || 'false').toLowerCase() === 'true';
 // Lenco needs an email for every payment. Customers are not asked for one,
 // so payment receipts go to the store's own address.
@@ -50,6 +51,7 @@ function validate(o) {
   if (!/^0[79]\d{8}$/.test(o.customer.phone)) return 'Please enter a 10-digit phone number, like 0977123456.';
   if (!o.paymentMethod) return 'Please choose how you want to pay.';
   if (o.paymentMethod === 'cash' && !cashAllowed()) return 'Cash on delivery is not available.';
+  if (o.paymentMethod === 'card' && !cardAllowed()) return 'Card payments are not available right now. Please pay with Airtel Money or MTN MoMo.';
   if (!o.cart.length) return 'Your cart is empty.';
   return null;
 }
