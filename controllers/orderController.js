@@ -175,6 +175,22 @@ exports.createOrder = async (req, res) => {
       if (!reference) return res.status(400).json({ success: false, message: 'Missing payment reference.' });
       docId = reference;
       const v = await verifyCollection(reference);
+      // The Lenco window was closed before it reported success. Mobile money
+      // is often approved on the phone after that, so ask Lenco before
+      // telling the customer anything. Only save the order if Lenco has the
+      // payment as successful or still pending.
+      if (req.body.closed === true) {
+        const found = v.verified && ['successful', 'pending'].includes(v.status);
+        if (!found) {
+          return res.status(402).json({
+            success: false,
+            checked: v.verified,
+            message: v.verified
+              ? 'Your payment was not completed, so you have not been charged. You can try again.'
+              : `We could not confirm your payment yet. If money has left your account, please message us on WhatsApp with this reference and we will sort it out: ${reference}`,
+          });
+        }
+      }
       if (v.status === 'unverified') {
         status = 'paid-unverified';
       } else if (!v.verified) {
