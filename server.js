@@ -13,7 +13,8 @@ app.use(cors({
     credentials: true,
 }))
 
-app.use(express.json());
+// Keep the raw body so Lenco webhook signatures can be checked.
+app.use(express.json({ verify: (req, res, buf) => { req.rawBody = buf; } }));
 
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, "build")));
@@ -23,6 +24,8 @@ app.use('/api', userRoutes);
 app.get("/{*any}", (req, res) => {
     res.sendFile(path.join(__dirname, "build", "index.html"));
 });
+
+require('./controllers/orderController').startPaymentChecks();
 
 app.listen(port,() => {
   console.log(`Server running at http://localhost:${port}`);

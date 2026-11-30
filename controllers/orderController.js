@@ -1,7 +1,15 @@
 const { db } = require('../config/firebase');
 const transporter = require('../config/mailer');
 const { quoteCart, parseSizes, sanitizeCart } = require('../services/pricing');
+const crypto = require('crypto');
 const { verifyCollection } = require('../services/lenco');
+
+// Orders are saved as "awaiting-payment" before the Lenco window opens, so a
+// paid order can never be lost. They move on to paid (or failed) when:
+//  - the customer's browser reports back (POST /api/orders), or
+//  - Lenco tells the server directly (POST /api/lenco/webhook), or
+//  - the server's own check finds the payment (every few minutes).
+const OPEN = ['awaiting-payment', 'payment-pending'];
 
 const PAY_METHODS = ['airtel', 'mtn', 'card', 'cash'];
 const DELIVERY = { lusaka: 'Lusaka (Yango biker)', outside: 'Outside Lusaka (Platinum)' };
@@ -65,8 +73,14 @@ async function saveOrder(docId, order, { reduceStock }) {
   await db.runTransaction(async (tx) => {
     const existing = await tx.get(ref);
     if (existing.exists) {
-      order.__alreadySaved = true;
-      return;
+      const prev = existing.data();
+      // Only an order still waiting for its payment may be updated.
+      if (!OPEN.includes(prev.status) || OPEN.includes(order.status)) {
+        order.__alreadySaved = true;
+        order.__existing = prev;
+        return;
+      }
+      order.createdAt = prev.createdAt || order.createdAt;
     }
 
     const updates = [];
@@ -191,20 +205,10 @@ exports.createOrder = async (req, res) => {
           });
         }
       }
-      if (v.status === 'unverified') {
-        status = 'paid-unverified';
-      } else if (!v.verified) {
-        status = 'payment-check-failed';
-      } else if (v.status === 'successful') {
-        if (v.amount + 0.01 < quote.total || (v.currency && v.currency !== 'ZMW')) {
-          status = 'paid-wrong-amount';
-        } else {
-          status = 'paid';
-        }
-      } else if (v.status === 'failed') {
+      status = statusFrom(v, quote.total);
+      if (status === 'failed') {
+        await markFailed(reference);
         return res.status(402).json({ success: false, message: 'Your payment did not go through. You have not been charged.' });
-      } else {
-        status = 'payment-pending';
       }
     }
 
@@ -231,11 +235,162 @@ exports.createOrder = async (req, res) => {
     const saved = await saveOrder(docId, order, { reduceStock });
     // Email is sent in the background so the customer never waits on it.
     // The order is already saved in Firestore (sales) either way.
-    if (!saved.__alreadySaved) emailOrder(saved);
+    if (!saved.__alreadySaved && !OPEN.includes(saved.status)) emailOrder(saved);
 
-    return res.status(201).json({ success: true, order: publicOrder(saved) });
+    return res.status(201).json({ success: true, order: publicOrder(saved.__alreadySaved && saved.__existing && !OPEN.includes(saved.__existing.status) ? saved.__existing : saved) });
   } catch (error) {
     console.error('create order error:', error);
     return res.status(500).json({ success: false, message: 'We could not save your order. If you paid, please message us on WhatsApp with your payment reference.' });
   }
 };
+
+
+function statusFrom(v, total) {
+  if (v.status === 'unverified') return 'paid-unverified';
+  if (!v.verified) return 'payment-check-failed';
+  if (v.status === 'successful') {
+    return (v.amount + 0.01 < total || (v.currency && v.currency !== 'ZMW')) ? 'paid-wrong-amount' : 'paid';
+  }
+  if (v.status === 'failed') return 'failed';
+  return 'payment-pending';
+}
+
+async function markFailed(reference) {
+  const ref = db.collection('sales').doc(reference);
+  try {
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (snap.exists && OPEN.includes(snap.data().status)) tx.update(ref, { status: 'payment-failed', updatedAt: new Date() });
+    });
+  } catch (e) {
+    console.error('could not mark payment failed', reference, e.message);
+  }
+}
+
+// POST /api/orders/start
+// Called just before the Lenco window opens. Saves the order as
+// "awaiting-payment" (no stock taken yet) so it exists even if the customer's
+// browser never reports back.
+exports.startOrder = async (req, res) => {
+  try {
+    const o = readOrderBody(req.body);
+    const err = validate(o);
+    if (err) return res.status(400).json({ success: false, message: err });
+    if (o.paymentMethod === 'cash') return res.status(400).json({ success: false, message: 'Not needed for cash orders.' });
+    const reference = safeRef(req.body.reference);
+    if (!reference) return res.status(400).json({ success: false, message: 'Missing payment reference.' });
+
+    const quote = await quoteCart(o.cart);
+    if (!quote.items.length) return res.status(400).json({ success: false, message: 'Your cart is empty.' });
+    if (quote.problems.length) return res.status(409).json({ success: false, message: 'Some items have sold out. Please update your cart.', problems: quote.problems });
+
+    const order = {
+      orderNumber: `LU-${reference.replace(/[^A-Za-z0-9]/g, '').slice(-6).toUpperCase()}`,
+      status: 'awaiting-payment',
+      paymentMethod: o.paymentMethod,
+      reference,
+      customer: o.customer,
+      customerPhone: o.customer.phone,
+      delivery: o.delivery,
+      note: o.note,
+      specialPacking: o.specialPacking,
+      cart: quote.items,
+      subtotal: quote.subtotal,
+      discount: quote.discount,
+      total: quote.total,
+      createdAt: new Date(),
+    };
+    const ref = db.collection('sales').doc(reference);
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists) tx.set(ref, order);
+    });
+    return res.status(201).json({ success: true, total: quote.total });
+  } catch (error) {
+    console.error('start order error:', error);
+    return res.status(500).json({ success: false, message: 'We could not start your payment. Please try again.' });
+  }
+};
+
+// Asks Lenco about a saved order that is still waiting for its payment and
+// moves it on. Used by the webhook and the regular check.
+async function confirmFromLenco(reference, source) {
+  const ref = db.collection('sales').doc(reference);
+  const snap = await ref.get();
+  if (!snap.exists) return 'unknown-order';
+  const prev = snap.data();
+  if (!OPEN.includes(prev.status)) return 'already-done';
+
+  const v = await verifyCollection(reference);
+  if (!v.verified) return v.status; // unverified (no key) or lookup-failed: try again later
+  const status = statusFrom(v, Number(prev.total) || 0);
+  if (status === 'failed') { await markFailed(reference); return 'failed'; }
+  if (status === 'payment-pending') {
+    if (prev.status !== 'payment-pending') await ref.update({ status: 'payment-pending', updatedAt: new Date() });
+    return 'pending';
+  }
+  const order = { ...prev, status, confirmedBy: source, paidAt: new Date() };
+  const saved = await saveOrder(reference, order, { reduceStock: true });
+  if (!saved.__alreadySaved) {
+    console.log(`Order ${saved.orderNumber} confirmed as ${saved.status} by ${source}.`);
+    emailOrder(saved);
+  }
+  return saved.status;
+}
+
+// POST /api/lenco/webhook
+// Lenco signs each event: X-Lenco-Signature = HMAC-SHA512 of the raw body,
+// keyed with the SHA-256 hex of the API token. We then ask Lenco again before
+// marking anything as paid.
+exports.lencoWebhook = async (req, res) => {
+  const secret = process.env.LENCO_SECRET_KEY;
+  const sig = String(req.get('x-lenco-signature') || '').toLowerCase();
+  if (!secret || !sig || !req.rawBody) return res.sendStatus(401);
+  const hashKey = crypto.createHash('sha256').update(secret).digest('hex');
+  const expected = crypto.createHmac('sha512', hashKey).update(req.rawBody).digest('hex');
+  const a = Buffer.from(expected);
+  const b = Buffer.from(sig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return res.sendStatus(401);
+
+  res.sendStatus(200); // answer quickly; do the work after
+  try {
+    const { event, data = {} } = req.body || {};
+    const reference = safeRef(data.reference || data.collection?.reference);
+    if (!reference || !/^collection\./.test(String(event))) return;
+    const result = await confirmFromLenco(reference, `webhook ${event}`);
+    console.log(`Lenco webhook ${event} for ${reference}: ${result}`);
+  } catch (e) {
+    console.error('Lenco webhook error:', e.message);
+  }
+};
+
+// Every few minutes, check orders that are still waiting for payment.
+// After 2 days without a payment they are marked "not-paid".
+let checking = false;
+async function checkWaitingOrders() {
+  if (checking || !process.env.LENCO_SECRET_KEY) return;
+  checking = true;
+  try {
+    const snap = await db.collection('sales').where('status', 'in', OPEN).limit(100).get();
+    const now = Date.now();
+    for (const doc of snap.docs) {
+      const d = doc.data();
+      const created = d.createdAt && d.createdAt.toDate ? d.createdAt.toDate().getTime() : new Date(d.createdAt || 0).getTime();
+      const age = now - created;
+      if (age < 60 * 1000) continue; // give the browser a minute first
+      const result = await confirmFromLenco(doc.id, 'auto-check');
+      if (OPEN.includes(result) || result === 'pending' || result === 'lookup-failed') {
+        if (age > 2 * 24 * 60 * 60 * 1000) await doc.ref.update({ status: 'not-paid', updatedAt: new Date() });
+      }
+    }
+  } catch (e) {
+    console.error('waiting-orders check failed:', e.message);
+  } finally {
+    checking = false;
+  }
+}
+exports.startPaymentChecks = () => {
+  setTimeout(checkWaitingOrders, 20 * 1000);
+  setInterval(checkWaitingOrders, 3 * 60 * 1000);
+};
+exports._test = { confirmFromLenco, checkWaitingOrders };

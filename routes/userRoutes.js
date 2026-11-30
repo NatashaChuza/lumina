@@ -32,7 +32,9 @@ router.get(
 
 // Checkout: price check, then order after payment (verified with Lenco).
 router.post("/checkout/quote", orderController.quote)
+router.post("/orders/start", orderController.startOrder)
 router.post("/orders", orderController.createOrder)
+router.post("/lenco/webhook", orderController.lencoWebhook)
 
 // The old /sales endpoint recorded sales without checking payment. It now
 // goes through the same verified order flow.
